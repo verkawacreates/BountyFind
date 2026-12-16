@@ -1,3 +1,5 @@
+package com.mycompany.bountyfinder;
+
 import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
@@ -9,8 +11,10 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.imageio.ImageIO;
@@ -25,13 +29,28 @@ import javax.swing.table.DefaultTableModel;
 /**
  * BountyFind: A Social Feed-Based Lost Item and Product Finder with Reward System
  * IT214 Object-Oriented Programming - BSIT-2R2
- * Single-File Complete Application with Window Icon & Image Rendering
+ *
+ * START THE PROGRAM FROM HERE (right-click this file > Run File).
+ *
+ * This file holds the screens and the Post / Reply / Reward / Notification classes.
+ * The Account / User / Administrator / Report classes and the MySQL code are in their own files.
  */
 public class BountyFind {
     public static void main(String[] args) {
         try {
             UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
         } catch (Exception ignored) {
+        }
+
+        // Connect to MySQL and load all saved data BEFORE showing any window
+        try {
+            BountyFindService.getInstance();
+        } catch (RuntimeException ex) {
+            JOptionPane.showMessageDialog(null,
+                    "Could not connect to the MySQL database.\n\n" + ex.getMessage()
+                    + "\n\nCheck that MySQL is running and that the settings at the top of Database.java are correct.",
+                    "Database error", JOptionPane.ERROR_MESSAGE);
+            System.exit(1);
         }
 
         SwingUtilities.invokeLater(() -> {
@@ -50,6 +69,7 @@ public class BountyFind {
 
 // ============================================================================
 // 1. ENUMERATIONS (Domain Attribute Types)
+//    (ReportStatus is in its own file, ReportStatus.java)
 // ============================================================================
 
 enum PostStatus {
@@ -62,10 +82,6 @@ enum Category {
 
 enum RewardStatus {
     PENDING, RELEASED
-}
-
-enum ReportStatus {
-    PENDING, RESOLVED, DISMISSED
 }
 
 enum NotificationType {
@@ -89,222 +105,13 @@ interface Notifiable {
 }
 
 // ============================================================================
-// 3. OOP DOMAIN MODEL (Abstraction, Inheritance, Encapsulation, Polymorphism)
+// 3. DOMAIN MODEL
+//    Account, User, Administrator and Report are in their own files.
+//    Every change below is also saved to MySQL (through PostDAO / NotificationDAO).
 // ============================================================================
 
-abstract class Account {
-    private static int idCounter = 100;
-
-    protected int accountId;
-    protected String name;
-    protected String email;
-    protected String passwordHash;
-    protected LocalDateTime createdAt;
-
-    public Account(String name, String email, String password) {
-        this.accountId = ++idCounter;
-        this.name = name;
-        this.email = email;
-        this.passwordHash = hashPassword(password);
-        this.createdAt = LocalDateTime.now();
-    }
-
-    private String hashPassword(String raw) {
-        return Integer.toHexString(raw.hashCode());
-    }
-
-    public boolean login(String email, String password) {
-        return this.email.equalsIgnoreCase(email.trim())
-                && this.passwordHash.equals(hashPassword(password));
-    }
-
-    public void logout() {
-        // Session cleanup hook
-    }
-
-    public boolean changePassword(String oldPwd, String newPwd) {
-        if (newPwd == null || newPwd.trim().length() < 4) {
-            return false;
-        }
-        if (this.passwordHash.equals(hashPassword(oldPwd))) {
-            this.passwordHash = hashPassword(newPwd.trim());
-            return true;
-        }
-        return false;
-    }
-
-    public abstract String getRole();
-
-    public int getAccountId() { return accountId; }
-    public String getName() { return name; }
-    public void setName(String name) { this.name = name; }
-    public String getEmail() { return email; }
-    public LocalDateTime getCreatedAt() { return createdAt; }
-}
-
-class User extends Account implements Notifiable {
-    private String contactNumber;
-    private double totalEarned;
-    private double totalGiven;
-    private final List<Post> posts;
-    private final Set<Post> savedPosts;
-    private final List<Notification> notifications;
-
-    public User(String name, String email, String password, String contactNumber) {
-        super(name, email, password);
-        this.contactNumber = contactNumber;
-        this.totalEarned = 0.0;
-        this.totalGiven = 0.0;
-        this.posts = new ArrayList<>();
-        this.savedPosts = new LinkedHashSet<>();
-        this.notifications = new ArrayList<>();
-    }
-
-    public Post createPost(Post post) {
-        posts.add(post);
-        return post;
-    }
-
-    public void savePost(Post post) {
-        savedPosts.add(post);
-    }
-
-    public void unsavePost(Post post) {
-        savedPosts.remove(post);
-    }
-
-    public boolean isPostSaved(Post post) {
-        return savedPosts.contains(post);
-    }
-
-    public Reply replyTo(Post post, String message, String photoPath, String foundLocation) {
-        Reply reply = new Reply(this, message, photoPath, foundLocation);
-        post.addReply(reply);
-        post.getAuthor().receive(new Notification(
-                post.getAuthor(),
-                NotificationType.NEW_REPLY,
-                this.getName() + " replied to your post: \"" + post.getTitle() + "\""
-        ));
-        return reply;
-    }
-
-    public Reward confirmReply(Post post, Reply reply) {
-        Reward reward = post.confirmReply(reply);
-        if (reward != null) {
-            this.totalGiven += reward.getAmount();
-            reply.getFinder().addEarned(reward.getAmount());
-
-            reply.getFinder().receive(new Notification(
-                    reply.getFinder(),
-                    NotificationType.REPLY_CONFIRMED,
-                    "Your reply on \"" + post.getTitle() + "\" was confirmed by " + this.getName() + "!"
-            ));
-            reply.getFinder().receive(new Notification(
-                    reply.getFinder(),
-                    NotificationType.REWARD_RECEIVED,
-                    String.format("Reward of \u20B1%.2f released for \"%s\"!", reward.getAmount(), post.getTitle())
-            ));
-        }
-        return reward;
-    }
-
-    public Report fileReport(Reportable target, String reason) {
-        return new Report(this, target, reason);
-    }
-
-    public List<Post> viewHistory() {
-        return new ArrayList<>(posts);
-    }
-
-    public void updateProfile(String newName, String newContact) {
-        if (newName != null && !newName.trim().isEmpty()) {
-            this.name = newName.trim();
-        }
-        if (newContact != null && !newContact.trim().isEmpty()) {
-            this.contactNumber = newContact.trim();
-        }
-    }
-
-    public void addEarned(double amount) { this.totalEarned += amount; }
-    public void addGiven(double amount) { this.totalGiven += amount; }
-
-    @Override
-    public String getRole() {
-        return "User";
-    }
-
-    @Override
-    public void receive(Notification notification) {
-        notifications.add(0, notification);
-    }
-
-    @Override
-    public int getUnreadCount() {
-        int count = 0;
-        for (Notification n : notifications) {
-            if (!n.isRead()) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    public String getContactNumber() { return contactNumber; }
-    public double getTotalEarned() { return totalEarned; }
-    public double getTotalGiven() { return totalGiven; }
-    public Set<Post> getSavedPosts() { return savedPosts; }
-    public List<Notification> getNotifications() { return notifications; }
-}
-
-class Administrator extends Account {
-    private final String staffId;
-
-    public Administrator(String name, String email, String password, String staffId) {
-        super(name, email, password);
-        this.staffId = staffId;
-    }
-
-    public void reviewReport(Report report) {
-        if (report != null && report.isPending()) {
-            removeContent(report.getTarget());
-            report.resolve(this);
-            report.getReporter().receive(new Notification(
-                    report.getReporter(),
-                    NotificationType.REPORT_RESOLVED,
-                    "Your report #" + report.getReportId() + " was resolved and violating content was removed."
-            ));
-        }
-    }
-
-    public void removeContent(Reportable target) {
-        if (target != null && !target.isRemoved()) {
-            target.remove();
-        }
-    }
-
-    public void dismissReport(Report report) {
-        if (report != null && report.isPending()) {
-            report.dismiss(this);
-            report.getReporter().receive(new Notification(
-                    report.getReporter(),
-                    NotificationType.REPORT_RESOLVED,
-                    "Your report #" + report.getReportId() + " was reviewed and dismissed by Admin."
-            ));
-        }
-    }
-
-    @Override
-    public String getRole() {
-        return "Administrator";
-    }
-
-    public String getStaffId() { return staffId; }
-}
-
 abstract class Post implements Reportable {
-    private static int postCounter = 100;
-
-    protected int postId;
+    protected int postId;                 // the database gives this a number when the post is saved
     protected User author;
     protected String title;
     protected String description;
@@ -317,9 +124,9 @@ abstract class Post implements Reportable {
     protected List<Reply> replies;
     protected boolean removed;
 
+    // New post
     public Post(User author, String title, String description, Category category,
                 String location, double bountyAmount) {
-        this.postId = ++postCounter;
         this.author = author;
         this.title = title;
         this.description = description;
@@ -333,7 +140,25 @@ abstract class Post implements Reportable {
         this.removed = false;
     }
 
+    // Post loaded from the database
+    protected Post(int postId, User author, String title, String description, Category category,
+                   String location, double bountyAmount, PostStatus status,
+                   LocalDateTime createdAt, boolean removed) {
+        this(author, title, description, category, location, bountyAmount);
+        this.postId = postId;
+        this.status = status;
+        this.createdAt = createdAt;
+        this.removed = removed;
+    }
+
+    // Used only while loading from MySQL (these do not save anything)
+    void attachPhoto(String path) { photos.add(path); }
+    void attachReply(Reply reply) { replies.add(reply); }
+    void setPostId(int postId) { this.postId = postId; }
+
     public void addReply(Reply reply) {
+        reply.setPostId(postId);
+        PostDAO.insertReply(reply);          // save the reply
         this.replies.add(reply);
     }
 
@@ -345,15 +170,19 @@ abstract class Post implements Reportable {
         updateStatus(PostStatus.FOUND);
         Reward reward = new Reward(this, reply);
         reward.release();
+        PostDAO.insertReward(reward);        // save the reward
         return reward;
     }
 
     public void updateStatus(PostStatus status) {
         this.status = status;
+        if (postId != 0) {
+            PostDAO.updateStatus(postId, status);
+        }
     }
 
     public void close() {
-        this.status = PostStatus.CLOSED;
+        updateStatus(PostStatus.CLOSED);
     }
 
     public boolean isOwnedBy(User user) {
@@ -370,7 +199,12 @@ abstract class Post implements Reportable {
     public boolean isRemoved() { return removed; }
 
     @Override
-    public void remove() { this.removed = true; }
+    public void remove() {
+        this.removed = true;
+        if (postId != 0) {
+            PostDAO.markRemoved(postId);
+        }
+    }
 
     @Override
     public String getReportableSummary() {
@@ -391,6 +225,9 @@ abstract class Post implements Reportable {
     public void addPhoto(String photoPath) {
         if (photoPath != null && !photoPath.trim().isEmpty()) {
             this.photos.add(photoPath.trim());
+            if (postId != 0) {
+                PostDAO.insertPhoto(postId, photoPath.trim());
+            }
         }
     }
 
@@ -408,6 +245,17 @@ class MissingItemPost extends Post {
         super(author, title, description, category, location, bountyAmount);
         this.itemName = itemName;
         this.brand = brand;
+        this.dateLost = dateLost;
+    }
+
+    // Loaded from the database
+    public MissingItemPost(int postId, User author, String title, String description, Category category,
+                           String location, double bountyAmount, PostStatus status,
+                           LocalDateTime createdAt, boolean removed,
+                           String itemName, String brand, LocalDate dateLost) {
+        super(postId, author, title, description, category, location, bountyAmount, status, createdAt, removed);
+        this.itemName = itemName;
+        this.brand = brand == null ? "" : brand;
         this.dateLost = dateLost;
     }
 
@@ -441,6 +289,17 @@ class ProductRequestPost extends Post {
         this.dateLastSeen = dateLastSeen;
     }
 
+    // Loaded from the database
+    public ProductRequestPost(int postId, User author, String title, String description, Category category,
+                              String location, double bountyAmount, PostStatus status,
+                              LocalDateTime createdAt, boolean removed,
+                              String productName, String brand, LocalDate dateLastSeen) {
+        super(postId, author, title, description, category, location, bountyAmount, status, createdAt, removed);
+        this.productName = productName;
+        this.brand = brand == null ? "" : brand;
+        this.dateLastSeen = dateLastSeen;
+    }
+
     @Override
     public String getPostType() {
         return "PRODUCT REQUEST";
@@ -458,9 +317,8 @@ class ProductRequestPost extends Post {
 }
 
 class Reply implements Reportable {
-    private static int replyCounter = 500;
-
-    private final int replyId;
+    private int replyId;                  // the database gives this a number when saved
+    private int postId;
     private final User finder;
     private final String message;
     private final String photoPath;
@@ -469,8 +327,8 @@ class Reply implements Reportable {
     private final LocalDateTime createdAt;
     private boolean removed;
 
+    // New reply
     public Reply(User finder, String message, String photoPath, String foundLocation) {
-        this.replyId = ++replyCounter;
         this.finder = finder;
         this.message = message;
         this.photoPath = photoPath;
@@ -480,7 +338,30 @@ class Reply implements Reportable {
         this.removed = false;
     }
 
-    public void confirm() { this.confirmed = true; }
+    // Loaded from the database
+    public Reply(int replyId, int postId, User finder, String message, String photoPath,
+                 String foundLocation, boolean confirmed, LocalDateTime createdAt, boolean removed) {
+        this.replyId = replyId;
+        this.postId = postId;
+        this.finder = finder;
+        this.message = message;
+        this.photoPath = photoPath;
+        this.foundLocation = foundLocation;
+        this.confirmed = confirmed;
+        this.createdAt = createdAt;
+        this.removed = removed;
+    }
+
+    void setReplyId(int replyId) { this.replyId = replyId; }
+    void setPostId(int postId) { this.postId = postId; }
+    public int getPostId() { return postId; }
+
+    public void confirm() {
+        this.confirmed = true;
+        if (replyId != 0) {
+            PostDAO.markReplyConfirmed(replyId);
+        }
+    }
     public boolean isConfirmed() { return confirmed; }
 
     @Override
@@ -490,7 +371,12 @@ class Reply implements Reportable {
     public boolean isRemoved() { return removed; }
 
     @Override
-    public void remove() { this.removed = true; }
+    public void remove() {
+        this.removed = true;
+        if (replyId != 0) {
+            PostDAO.markReplyRemoved(replyId);
+        }
+    }
 
     @Override
     public String getReportableSummary() {
@@ -506,9 +392,7 @@ class Reply implements Reportable {
 }
 
 class Reward {
-    private static int rewardCounter = 900;
-
-    private final int rewardId;
+    private int rewardId;                 // the database gives this a number when saved
     private final Post post;
     private final Reply reply;
     private final User finder;
@@ -516,8 +400,8 @@ class Reward {
     private RewardStatus status;
     private LocalDateTime releasedAt;
 
+    // New reward
     public Reward(Post post, Reply reply) {
-        this.rewardId = ++rewardCounter;
         this.post = post;
         this.reply = reply;
         this.finder = reply.getFinder();
@@ -525,10 +409,24 @@ class Reward {
         this.status = RewardStatus.PENDING;
     }
 
+    // Loaded from the database
+    public Reward(int rewardId, Post post, Reply reply, double amount,
+                  RewardStatus status, LocalDateTime releasedAt) {
+        this.rewardId = rewardId;
+        this.post = post;
+        this.reply = reply;
+        this.finder = reply.getFinder();
+        this.amount = amount;
+        this.status = status;
+        this.releasedAt = releasedAt;
+    }
+
     public void release() {
         this.status = RewardStatus.RELEASED;
         this.releasedAt = LocalDateTime.now();
     }
+
+    void setRewardId(int rewardId) { this.rewardId = rewardId; }
 
     public int getRewardId() { return rewardId; }
     public Post getPost() { return post; }
@@ -539,61 +437,16 @@ class Reward {
     public LocalDateTime getReleasedAt() { return releasedAt; }
 }
 
-class Report {
-    private static int reportCounter = 700;
-
-    private final int reportId;
-    private final User reporter;
-    private final Reportable target;
-    private final String reason;
-    private ReportStatus status;
-    private Administrator handledBy;
-    private final LocalDateTime createdAt;
-
-    public Report(User reporter, Reportable target, String reason) {
-        this.reportId = ++reportCounter;
-        this.reporter = reporter;
-        this.target = target;
-        this.reason = reason;
-        this.status = ReportStatus.PENDING;
-        this.createdAt = LocalDateTime.now();
-    }
-
-    public void resolve(Administrator admin) {
-        this.handledBy = admin;
-        this.status = ReportStatus.RESOLVED;
-    }
-
-    public void dismiss(Administrator admin) {
-        this.handledBy = admin;
-        this.status = ReportStatus.DISMISSED;
-    }
-
-    public boolean isPending() {
-        return this.status == ReportStatus.PENDING;
-    }
-
-    public int getReportId() { return reportId; }
-    public User getReporter() { return reporter; }
-    public Reportable getTarget() { return target; }
-    public String getReason() { return reason; }
-    public ReportStatus getStatus() { return status; }
-    public Administrator getHandledBy() { return handledBy; }
-    public LocalDateTime getCreatedAt() { return createdAt; }
-}
-
 class Notification {
-    private static int notifCounter = 300;
-
-    private final int notificationId;
+    private int notificationId;           // the database gives this a number when saved
     private final User recipient;
     private final NotificationType type;
     private final String message;
     private boolean read;
     private final LocalDateTime createdAt;
 
+    // New notification
     public Notification(User recipient, NotificationType type, String message) {
-        this.notificationId = ++notifCounter;
         this.recipient = recipient;
         this.type = type;
         this.message = message;
@@ -601,7 +454,26 @@ class Notification {
         this.createdAt = LocalDateTime.now();
     }
 
-    public void markAsRead() { this.read = true; }
+    // Loaded from the database
+    public Notification(int notificationId, User recipient, NotificationType type, String message,
+                        boolean read, LocalDateTime createdAt) {
+        this.notificationId = notificationId;
+        this.recipient = recipient;
+        this.type = type;
+        this.message = message;
+        this.read = read;
+        this.createdAt = createdAt;
+    }
+
+    public void markAsRead() {
+        this.read = true;
+        if (notificationId != 0) {
+            NotificationDAO.markRead(notificationId);
+        }
+    }
+
+    void setNotificationId(int notificationId) { this.notificationId = notificationId; }
+
     public boolean isRead() { return read; }
     public int getNotificationId() { return notificationId; }
     public User getRecipient() { return recipient; }
@@ -611,7 +483,9 @@ class Notification {
 }
 
 // ============================================================================
-// 4. DATA & BUSINESS SERVICE (In-Memory Store + Pre-Seeded Demo Records)
+// 4. DATA & BUSINESS SERVICE
+//    On start-up everything is loaded from MySQL into memory. Every change is
+//    saved to MySQL straight away, so nothing is lost when the program closes.
 // ============================================================================
 
 class BountyFindService {
@@ -627,7 +501,12 @@ class BountyFindService {
         posts = new ArrayList<>();
         rewards = new ArrayList<>();
         reports = new ArrayList<>();
-        seedInitialData();
+
+        Database.createTables();
+        loadFromDatabase();
+        if (accounts.isEmpty()) {
+            seedInitialData();       // first run only: fill an empty database with demo records
+        }
     }
 
     public static synchronized BountyFindService getInstance() {
@@ -637,6 +516,41 @@ class BountyFindService {
         return instance;
     }
 
+    // Reads everything from MySQL and connects the objects to each other
+    private void loadFromDatabase() {
+        Map<Integer, Account> accountsById = new HashMap<>();
+        for (Account a : Database.getAllAccounts()) {
+            accounts.add(a);
+            accountsById.put(a.getAccountId(), a);
+        }
+
+        posts.addAll(PostDAO.loadAllPosts(accountsById));
+        Map<Integer, Post> postsById = new HashMap<>();
+        Map<Integer, Reply> repliesById = new HashMap<>();
+        for (Post p : posts) {
+            postsById.put(p.getId(), p);
+            for (Reply r : p.getReplies()) {
+                repliesById.put(r.getId(), r);
+            }
+            p.getAuthor().attachPost(p);
+        }
+
+        rewards.addAll(PostDAO.loadAllRewards(postsById, repliesById));
+        reports.addAll(Database.loadReports(accountsById, postsById, repliesById));
+
+        for (int[] saved : Database.getAllSavedPosts()) {
+            Account a = accountsById.get(saved[0]);
+            Post p = postsById.get(saved[1]);
+            if (a instanceof User && p != null) {
+                ((User) a).attachSavedPost(p);
+            }
+        }
+
+        for (Notification n : NotificationDAO.loadAll(accountsById)) {
+            n.getRecipient().attachNotification(n);
+        }
+    }
+
     private void seedInitialData() {
         User johnver = new User("Johnver Ordeniza", "johnver@ustp.edu.ph", "1234", "0917-111-2233");
         User jet = new User("Jet Clev Tion", "jet@ustp.edu.ph", "1234", "0917-444-5566");
@@ -644,14 +558,14 @@ class BountyFindService {
         User nicole = new User("Nicole Duyan", "nicole@ustp.edu.ph", "1234", "0918-222-3344");
         Administrator admin = new Administrator("Mrs. Jocelyn Garrido (Admin)", "admin@ustp.edu.ph", "admin123", "2026-004");
 
+        Account[] seedAccounts = {johnver, jet, mark, nicole, admin};
+        for (Account a : seedAccounts) {
+            Database.saveAccount(a);
+            accounts.add(a);
+        }
+
         johnver.addEarned(1500.00);
         johnver.addGiven(500.00);
-
-        accounts.add(johnver);
-        accounts.add(jet);
-        accounts.add(mark);
-        accounts.add(nicole);
-        accounts.add(admin);
 
         // Post 1: Missing Headset
         MissingItemPost post1 = new MissingItemPost(
@@ -667,7 +581,7 @@ class BountyFindService {
         );
         post1.addPhoto("sample_headset.png");
         nicole.createPost(post1);
-        posts.add(post1);
+        posts.add(0, post1);
 
         jet.replyTo(post1,
                 "Found on the teacher's podium in Rm 09-308! Turned over to lab guard.",
@@ -688,7 +602,7 @@ class BountyFindService {
         );
         post2.addPhoto("sample_shampoo.png");
         mark.createPost(post2);
-        posts.add(post2);
+        posts.add(0, post2);
 
         // Post 3: Missing USTP ID & Lanyard
         MissingItemPost post3 = new MissingItemPost(
@@ -704,7 +618,7 @@ class BountyFindService {
         );
         post3.addPhoto("sample_id.png");
         johnver.createPost(post3);
-        posts.add(post3);
+        posts.add(0, post3);
 
         // Post 4: Resolved/Found Post with Released Reward
         MissingItemPost post4 = new MissingItemPost(
@@ -720,7 +634,7 @@ class BountyFindService {
         );
         post4.addPhoto("sample_calc.png");
         mark.createPost(post4);
-        posts.add(post4);
+        posts.add(0, post4);
 
         Reply foundCalcReply = johnver.replyTo(post4,
                 "Picked it up after class and kept it safe. Ready to hand over at the library.",
@@ -728,7 +642,7 @@ class BountyFindService {
                 "USTP Main Library");
         Reward releasedReward = mark.confirmReply(post4, foundCalcReply);
         if (releasedReward != null) {
-            rewards.add(releasedReward);
+            rewards.add(0, releasedReward);
         }
 
         // Post 5: Suspicious Post for Admin Moderation Demo
@@ -745,9 +659,9 @@ class BountyFindService {
         );
         spamPost.addPhoto("sample_scam.png");
         jet.createPost(spamPost);
-        posts.add(spamPost);
+        posts.add(0, spamPost);
 
-        reports.add(johnver.fileReport(spamPost, "Suspected scam / fraudulent bounty post"));
+        reports.add(0, johnver.fileReport(spamPost, "Suspected scam / fraudulent bounty post"));
         johnver.savePost(post1);
     }
 
@@ -767,23 +681,26 @@ class BountyFindService {
             }
         }
         User newUser = new User(name.trim(), email.trim(), password, contact.trim());
+        Database.saveAccount(newUser);       // save to MySQL
         accounts.add(newUser);
         return newUser;
     }
 
     public void addPost(Post post) {
-        post.getAuthor().createPost(post);
+        post.getAuthor().createPost(post);   // saves to MySQL
         posts.add(0, post);
     }
 
     public void addReward(Reward reward) {
-        if (reward != null) {
+        // The reward is already saved by Post.confirmReply, this only keeps it in the list
+        if (reward != null && !rewards.contains(reward)) {
             rewards.add(0, reward);
         }
     }
 
     public void addReport(Report report) {
-        if (report != null) {
+        // The report is already saved by User.fileReport, this only keeps it in the list
+        if (report != null && !reports.contains(report)) {
             reports.add(0, report);
         }
     }
@@ -2618,6 +2535,7 @@ class MainDashboardFrame extends JFrame {
                 ((User) currentAccount).updateProfile(nameField.getText(), contactField.getText());
             } else {
                 currentAccount.setName(nameField.getText().trim());
+                Database.updateName(currentAccount);
             }
             refreshHeaderStats();
             JOptionPane.showMessageDialog(this, "Profile updated successfully.");
